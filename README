@@ -1,8 +1,52 @@
-Unikey (Vietnamese Input Method) engine support for Fcitx
+Unikey (Vietnamese Input Method) engine support for Fcitx5
 
 Released under mixed GPLv2+
 
-Install:
+Installation:
+
+1. Install packages for your distribution:
+
+- Ubuntu / Debian:
+  $ sudo apt update
+  $ sudo apt install fcitx5 fcitx5-unikey fcitx5-config-qt
+
+  (Optional frontends for GTK/Qt applications if not pulled automatically:)
+  $ sudo apt install fcitx5-frontend-gtk3 fcitx5-frontend-gtk4 fcitx5-frontend-qt5
+  (On Ubuntu 24.04+ / Debian 13+ for Qt6 apps:)
+  $ sudo apt install fcitx5-frontend-qt6
+
+- Fedora:
+  $ sudo dnf install fcitx5 fcitx5-autostart fcitx5-unikey fcitx5-configtool
+
+- Arch Linux:
+  $ sudo pacman -S fcitx5-im fcitx5-unikey
+
+2. Configure Fcitx5 as your input method framework:
+
+- On Ubuntu / Debian:
+  $ im-config -n fcitx5
+
+- On other distributions (X11 or if your desktop does not set them automatically),
+  add the following environment variables system-wide in /etc/environment
+  (or per-user in ~/.config/environment.d/fcitx5.conf for systemd sessions):
+  GTK_IM_MODULE=fcitx
+  QT_IM_MODULE=fcitx
+  XMODIFIERS=@im=fcitx
+
+  (If configuring via a shell startup file such as ~/.xprofile or ~/.xinitrc for
+  startx, prefix each line with "export ".)
+
+  (On Wayland desktops such as GNOME or KDE Plasma, select Fcitx 5 in your
+  desktop's virtual keyboard / input method settings if applicable.)
+
+3. Log out and log back in (or reboot) for the changes to take effect.
+
+4. Add Unikey input method:
+   Open "Fcitx 5 Configuration" (fcitx5-configtool). Uncheck "Only Show Current Language"
+   if it is checked, search for "Unikey" under Available Input Method, and add it to
+   your Current Input Method list.
+
+Build from source:
 $ mkdir build && cd build
 $ cmake -DCMAKE_INSTALL_PREFIX=[prefix to fcitx5] ..
 $ make
