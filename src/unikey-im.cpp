@@ -18,6 +18,7 @@
 #include <cassert>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <fcitx-config/iniparser.h>
 #include <fcitx-utils/capabilityflags.h>
@@ -51,6 +52,7 @@
 #include <memory>
 #include <string>
 #include <string_view>
+#include <tuple>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -148,6 +150,12 @@ public:
         }
 
         prepareDirect(keyEvent);
+        if (direct_ && keyEvent.key().check(FcitxKey_BackSpace) &&
+            hasSelection()) {
+            // The client only removes the selection, the word stays.
+            replaceSelection("");
+            return;
+        }
         if (!direct_ && keyEvent.key().isSimple() &&
             !keyEvent.rawKey().check(FcitxKey_space)) {
             rebuildPreedit();
@@ -176,6 +184,8 @@ public:
     // what changed.
     bool canDirect() const;
     bool clientHasWord() const;
+    bool hasSelection() const;
+    void replaceSelection(const std::string &added, size_t removed = 0);
     void prepareDirect(const KeyEvent &keyEvent);
     void rebuildDirect();
     void applyDirect();
@@ -204,6 +214,7 @@ public:
         direct_ = false;
         shown_.clear();
         history_.clear();
+        replaced_.clear();
         updatePreedit();
         lastShiftPressed_ = FcitxKey_None;
     }
@@ -373,6 +384,8 @@ private:
     std::string shown_;
     // Earlier states of the current word, the client may report them late.
     std::vector<std::string> history_;
+    // Selections that are already replaced, they may be reported late as well.
+    std::vector<std::tuple<std::string, unsigned int, unsigned int>> replaced_;
     uint64_t lastEdit_ = 0;
     uint64_t lastKey_ = 0;
     KeySym lastShiftPressed_ = FcitxKey_None;
@@ -826,6 +839,44 @@ bool UnikeyState::clientHasWord() const {
                [before](const auto &old) { return before.ends_with(old); });
 }
 
+bool UnikeyState::hasSelection() const {
+    const auto &surrounding = ic_->surroundingText();
+    const auto &text = surrounding.text();
+    const size_t begin = std::min(surrounding.cursor(), surrounding.anchor());
+    const size_t end = std::max(surrounding.cursor(), surrounding.anchor());
+    const auto length = utf8::lengthValidated(text);
+    if (begin == end || length == utf8::INVALID_LENGTH || end > length) {
+        return false;
+    }
+    const std::string_view before(text.data(),
+                                  utf8::ncharByteLength(text.begin(), begin));
+    return before.ends_with(shown_) &&
+           std::find(replaced_.begin(), replaced_.end(),
+                     std::make_tuple(text, surrounding.cursor(),
+                                     surrounding.anchor())) == replaced_.end();
+}
+
+// Keep our copy of the surrounding text up to date, the next key may come
+// before the client reports it.
+void UnikeyState::replaceSelection(const std::string &added, size_t removed) {
+    auto &surrounding = ic_->surroundingText();
+    auto text = surrounding.text();
+    const size_t begin = std::min(surrounding.cursor(), surrounding.anchor());
+    const size_t end = std::max(surrounding.cursor(), surrounding.anchor());
+    if (!surrounding.isValid() || end > utf8::length(text) || removed > begin) {
+        return;
+    }
+    if (begin != end) {
+        replaced_.emplace_back(text, surrounding.cursor(),
+                               surrounding.anchor());
+    }
+    const auto from = utf8::ncharByteLength(text.begin(), begin - removed);
+    const auto to = utf8::ncharByteLength(text.begin(), end);
+    text.replace(from, to - from, added);
+    const auto cursor = begin - removed + utf8::length(added);
+    surrounding.setText(text, cursor, cursor);
+}
+
 void UnikeyState::prepareDirect(const KeyEvent &keyEvent) {
     if (keyEvent.rawKey().isModifier()) {
         return;
@@ -915,30 +966,24 @@ void UnikeyState::applyDirect() {
     const auto removed = utf8::length(shown_.substr(same));
     const auto added = preeditStr_.substr(same);
 
-    auto &surrounding = ic_->surroundingText();
-    auto text = surrounding.text();
-    const size_t begin = std::min(surrounding.cursor(), surrounding.anchor());
-    const size_t end = std::max(surrounding.cursor(), surrounding.anchor());
     if (removed > 0) {
-        // Cover the selection too, e.g. an inline completion after the word.
-        const auto offset = static_cast<int>(begin) -
-                            static_cast<int>(surrounding.cursor()) -
-                            static_cast<int>(removed);
-        ic_->deleteSurroundingText(offset, removed + (end - begin));
+        auto offset = -static_cast<int>(removed);
+        auto size = removed;
+        if (hasSelection()) {
+            // Cover the selection too, e.g. an inline completion after the
+            // word.
+            const auto &surrounding = ic_->surroundingText();
+            const auto cursor = static_cast<int>(surrounding.cursor());
+            const auto anchor = static_cast<int>(surrounding.anchor());
+            offset += std::min(anchor - cursor, 0);
+            size += std::abs(anchor - cursor);
+        }
+        ic_->deleteSurroundingText(offset, size);
     }
     if (!added.empty()) {
         ic_->commitString(added);
     }
-    // Keep our copy of the surrounding text up to date, the next key may come
-    // before the client reports it.
-    if (surrounding.isValid() && end <= utf8::length(text) &&
-        removed <= begin) {
-        const auto from = utf8::ncharByteLength(text.begin(), begin - removed);
-        const auto to = utf8::ncharByteLength(text.begin(), end);
-        text.replace(from, to - from, added);
-        const auto cursor = begin - removed + utf8::length(added);
-        surrounding.setText(text, cursor, cursor);
-    }
+    replaceSelection(added, removed);
     history_.push_back(shown_);
     shown_ = preeditStr_;
     lastEdit_ = now(CLOCK_MONOTONIC);

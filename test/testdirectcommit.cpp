@@ -5,6 +5,7 @@
  *
  */
 #include "testdir.h"
+#include <algorithm>
 #include <cstddef>
 #include <deque>
 #include <fcitx-config/rawconfig.h>
@@ -59,7 +60,11 @@ public:
             KeyEvent event(this, key);
             if (!keyEvent(event)) {
                 if (c == '<') {
-                    erase(-1, 1);
+                    if (anchor_ != cursor_) {
+                        insert("");
+                    } else {
+                        erase(-1, 1);
+                    }
                 } else {
                     insert(c == '|' ? "\n" : std::string(1, c));
                 }
@@ -67,11 +72,37 @@ public:
             report();
         }
     }
-    void click(size_t cursor) {
+    void click(size_t cursor) { select(cursor, cursor); }
+    void select(size_t anchor, size_t cursor) {
         cursor_ = cursor;
+        anchor_ = anchor;
         pending_.clear();
         reset();
         report();
+    }
+
+    // Inline completion: insert and select what follows the word.
+    void complete(const std::string &t) {
+        const auto cursor = cursor_;
+        insert(t);
+        anchor_ = cursor;
+        report(true);
+    }
+    void report(bool now = false) {
+        pending_.push_back({text, cursor_, anchor_});
+        while (pending_.size() > (now ? 0 : lag_)) {
+            const auto state = pending_.front();
+            pending_.pop_front();
+            surroundingText().setText(state.text, state.cursor, state.anchor);
+            updateSurroundingText();
+            if (now && pending_.empty()) {
+                // The client keeps reporting this until it catches up.
+                for (size_t i = 0; i < lag_; i++) {
+                    pending_.push_back(state);
+                }
+                break;
+            }
+        }
     }
 
     std::string text;
@@ -90,18 +121,13 @@ protected:
     }
 
 private:
-    void report() {
-        pending_.emplace_back(text, cursor_);
-        if (pending_.size() > lag_) {
-            auto [t, c] = pending_.front();
-            pending_.pop_front();
-            surroundingText().setText(t, c, c);
-            updateSurroundingText();
-        }
-    }
     void insert(const std::string &t) {
-        text.insert(utf8::ncharByteLength(text.begin(), cursor_), t);
-        cursor_ += utf8::length(t);
+        const auto begin = std::min(cursor_, anchor_);
+        const auto from = utf8::ncharByteLength(text.begin(), begin);
+        const auto to =
+            utf8::ncharByteLength(text.begin(), std::max(cursor_, anchor_));
+        text.replace(from, to - from, t);
+        cursor_ = anchor_ = begin + utf8::length(t);
     }
     void erase(int offset, unsigned int size) {
         const int from = static_cast<int>(cursor_) + offset;
@@ -111,12 +137,19 @@ private:
         const auto begin = utf8::ncharByteLength(text.begin(), from);
         const auto end = utf8::ncharByteLength(text.begin(), from + size);
         text.erase(begin, end - begin);
-        cursor_ = from;
+        cursor_ = anchor_ = from;
     }
+
+    struct State {
+        std::string text;
+        size_t cursor;
+        size_t anchor;
+    };
 
     size_t lag_;
     size_t cursor_ = 0;
-    std::deque<std::pair<std::string, size_t>> pending_;
+    size_t anchor_ = 0;
+    std::deque<State> pending_;
 };
 
 void run(Instance *instance) {
@@ -162,6 +195,43 @@ void run(Instance *instance) {
         field.click(3);
         field.type("h");
         FCITX_ASSERT(field.text == "xinh chào") << field.text;
+    }
+    // A selection is replaced only once, even if it is reported again late.
+    for (size_t lag : {0, 1, 2, 3}) {
+        for (const auto &[keys, expected] :
+             {std::pair<std::string, std::string>{"aas", "0123456789aấ"},
+              {"tieengs", "0123456789atiếng"}}) {
+            for (const bool backward : {false, true}) {
+                TextField field(icm, direct, lag);
+                field.text = "0123456789aXYZ";
+                field.select(backward ? 14 : 11, backward ? 11 : 14);
+                field.report(true);
+                field.type(keys);
+                FCITX_ASSERT(field.text == expected)
+                    << "lag " << lag << ": " << field.text;
+            }
+        }
+    }
+    // A completion selected after the word, and only then a late report.
+    for (size_t lag : {0, 1, 2, 3}) {
+        TextField field(icm, direct, lag);
+        field.type("0123456789 a");
+        field.complete("XYZ");
+        field.type("as");
+        FCITX_ASSERT(field.text == "0123456789 ấ")
+            << "lag " << lag << ": " << field.text;
+    }
+    // BackSpace removes a selected completion, not the word before it.
+    for (size_t lag : {0, 1, 2, 3}) {
+        TextField field(icm, direct, lag);
+        field.type("xin tiee");
+        field.complete("ng");
+        field.type("<");
+        FCITX_ASSERT(field.text == "xin tiê")
+            << "lag " << lag << ": " << field.text;
+        field.type("ngs");
+        FCITX_ASSERT(field.text == "xin tiếng")
+            << "lag " << lag << ": " << field.text;
     }
     // Everything else keeps the preedit.
     for (const auto caps :
