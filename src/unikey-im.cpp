@@ -32,6 +32,7 @@
 #include <fcitx-utils/macros.h>
 #include <fcitx-utils/misc.h>
 #include <fcitx-utils/standardpaths.h>
+#include <fcitx-utils/stringutils.h>
 #include <fcitx-utils/textformatflags.h>
 #include <fcitx-utils/utf8.h>
 #include <fcitx/action.h>
@@ -50,11 +51,13 @@
 #include <fcntl.h>
 #include <iterator>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <tuple>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 #define FCITX_UNIKEY_DEBUG() FCITX_LOGC(::fcitx::unikey, Debug)
@@ -68,6 +71,14 @@ FCITX_DEFINE_LOG_CATEGORY(unikey, "unikey");
 constexpr auto CONVERT_BUF_SIZE = 1024;
 constexpr auto MAX_LENGTH_VNWORD = 7;
 constexpr uint64_t DIRECT_LAG_USEC = 500000;
+// How long to wait for the client to report the last edit. If it reported
+// before, it is only busy.
+constexpr uint64_t CLIENT_WAIT_USEC = 60000;
+constexpr uint64_t CLIENT_BUSY_USEC = 1500000;
+// It reported something else than expected, maybe there is more to come.
+constexpr uint64_t CLIENT_CHANGED_USEC = 100000;
+constexpr uint64_t CLIENT_TRANSIENT_USEC = 20000;
+constexpr size_t MAX_TAIL = 64;
 const unsigned int Unikey_OC[] = {CONV_CHARSET_XUTF8,  CONV_CHARSET_TCVN3,
                                   CONV_CHARSET_VNIWIN, CONV_CHARSET_VIQR,
                                   CONV_CHARSET_BKHCM2, CONV_CHARSET_UNI_CSTRING,
@@ -132,6 +143,14 @@ int latinToUtf(unsigned char *dst, const unsigned char *src, int inSize,
     return (outLeft >= 0);
 }
 
+// Remove the last characters.
+void trimEnd(std::string &text, size_t chars) {
+    const auto length = utf8::length(text);
+    text.resize(chars < length
+                    ? utf8::ncharByteLength(text.begin(), length - chars)
+                    : 0);
+}
+
 } // namespace
 
 class UnikeyState final : public InputContextProperty {
@@ -149,11 +168,15 @@ public:
             return;
         }
 
+        if (erasePending(keyEvent)) {
+            return;
+        }
         prepareDirect(keyEvent);
         if (direct_ && keyEvent.key().check(FcitxKey_BackSpace) &&
             hasSelection()) {
             // The client only removes the selection, the word stays.
             replaceSelection("");
+            unreported_ = true;
             return;
         }
         if (!direct_ && keyEvent.key().isSimple() &&
@@ -161,6 +184,9 @@ public:
             rebuildPreedit();
         }
         preedit(keyEvent);
+        if (!keyEvent.accepted()) {
+            keyPassed(keyEvent);
+        }
 
         // check last keyevent with shift
         if (keyEvent.rawKey().sym() >= FcitxKey_space &&
@@ -189,6 +215,16 @@ public:
     void prepareDirect(const KeyEvent &keyEvent);
     void rebuildDirect();
     void applyDirect();
+    void replaceWord(const std::string &from, const std::string &to);
+    // Clients may drop a deletion while they are still busy with the last
+    // key, so it has to wait for their report. Keys that come meanwhile are
+    // merged.
+    void replaceLater(const std::string &from, const std::string &to);
+    void flushPending();
+    void dropPending();
+    bool erasePending(KeyEvent &keyEvent);
+    void keyPassed(const KeyEvent &keyEvent);
+    void clientReported();
 
     void eraseChars(int num_chars) {
         int i;
@@ -213,8 +249,6 @@ public:
         preeditStr_.clear();
         direct_ = false;
         shown_.clear();
-        history_.clear();
-        replaced_.clear();
         updatePreedit();
         lastShiftPressed_ = FcitxKey_None;
     }
@@ -382,10 +416,27 @@ private:
     bool direct_ = false;
     // Part of the current word that the client already has.
     std::string shown_;
-    // Earlier states of the current word, the client may report them late.
-    std::vector<std::string> history_;
-    // Selections that are already replaced, they may be reported late as well.
-    std::vector<std::tuple<std::string, unsigned int, unsigned int>> replaced_;
+    // The state with the last selection we replaced, it may be reported late.
+    std::optional<std::tuple<std::string, unsigned int, unsigned int>>
+        replaced_;
+    std::unique_ptr<EventSourceTime> pendingTimer_;
+    // The client has this, but should have that.
+    std::string pendingFrom_;
+    std::string pendingTo_;
+    // Characters to delete before that.
+    size_t pendingErase_ = 0;
+    // What the client should have before the cursor by now.
+    std::string tail_;
+    // The client has not reported our last edit yet.
+    bool unreported_ = false;
+    // The client has reported our edits before.
+    bool reports_ = false;
+    // It changed since our last edit, but not to what we expect.
+    bool changed_ = false;
+    uint64_t lastChange_ = 0;
+    // The client handled a key, and has not reported since.
+    bool passed_ = false;
+    std::tuple<std::string, unsigned int, unsigned int> lastReport_;
     uint64_t lastEdit_ = 0;
     uint64_t lastKey_ = 0;
     KeySym lastShiftPressed_ = FcitxKey_None;
@@ -482,6 +533,7 @@ UnikeyEngine::UnikeyEngine(Instance *instance)
             auto *ic = icEvent.inputContext();
             auto *state = ic->propertyFor(&factory_);
             state->mayRebuildStateFromSurroundingText_ = true;
+            state->clientReported();
         }));
 
     reloadConfig();
@@ -510,6 +562,7 @@ void UnikeyEngine::deactivate(const InputMethodEntry &entry,
     if (event.type() == EventType::InputContextSwitchInputMethod) {
         auto *state = event.inputContext()->propertyFor(&factory_);
         state->commit();
+        state->flushPending();
     }
     reset(entry, event);
 }
@@ -674,6 +727,7 @@ void UnikeyState::preedit(KeyEvent &keyEvent) {
 void UnikeyEngine::reset(const InputMethodEntry & /*entry*/,
                          InputContextEvent &event) {
     auto *state = event.inputContext()->propertyFor(&factory_);
+    state->dropPending();
     state->reset();
     if (event.type() == EventType::InputContextReset) {
         state->freshSurroundingText_ = true;
@@ -820,6 +874,9 @@ bool UnikeyState::canDirect() const {
 }
 
 bool UnikeyState::clientHasWord() const {
+    if (pendingTimer_) {
+        return true;
+    }
     const auto &surrounding = ic_->surroundingText();
     const auto &text = surrounding.text();
     const size_t cursor = std::min(surrounding.cursor(), surrounding.anchor());
@@ -832,11 +889,13 @@ bool UnikeyState::clientHasWord() const {
     if (before.ends_with(shown_)) {
         return true;
     }
+    if (changed_ &&
+        now(CLOCK_MONOTONIC) - lastChange_ > CLIENT_TRANSIENT_USEC) {
+        return false;
+    }
     // The client may not have caught up with the last few keys yet.
-    return now(CLOCK_MONOTONIC) - lastEdit_ < DIRECT_LAG_USEC &&
-           std::any_of(
-               history_.begin(), history_.end(),
-               [before](const auto &old) { return before.ends_with(old); });
+    return unreported_ && now(CLOCK_MONOTONIC) - lastEdit_ <
+                              (reports_ ? CLIENT_BUSY_USEC : DIRECT_LAG_USEC);
 }
 
 bool UnikeyState::hasSelection() const {
@@ -845,15 +904,13 @@ bool UnikeyState::hasSelection() const {
     const size_t begin = std::min(surrounding.cursor(), surrounding.anchor());
     const size_t end = std::max(surrounding.cursor(), surrounding.anchor());
     const auto length = utf8::lengthValidated(text);
-    if (begin == end || length == utf8::INVALID_LENGTH || end > length) {
+    if (unreported_ || begin == end || length == utf8::INVALID_LENGTH ||
+        end > length) {
         return false;
     }
     const std::string_view before(text.data(),
                                   utf8::ncharByteLength(text.begin(), begin));
-    return before.ends_with(shown_) &&
-           std::find(replaced_.begin(), replaced_.end(),
-                     std::make_tuple(text, surrounding.cursor(),
-                                     surrounding.anchor())) == replaced_.end();
+    return before.ends_with(shown_);
 }
 
 // Keep our copy of the surrounding text up to date, the next key may come
@@ -867,8 +924,7 @@ void UnikeyState::replaceSelection(const std::string &added, size_t removed) {
         return;
     }
     if (begin != end) {
-        replaced_.emplace_back(text, surrounding.cursor(),
-                               surrounding.anchor());
+        replaced_.emplace(text, surrounding.cursor(), surrounding.anchor());
     }
     const auto from = utf8::ncharByteLength(text.begin(), begin - removed);
     const auto to = utf8::ncharByteLength(text.begin(), end);
@@ -880,6 +936,11 @@ void UnikeyState::replaceSelection(const std::string &added, size_t removed) {
 void UnikeyState::prepareDirect(const KeyEvent &keyEvent) {
     if (keyEvent.rawKey().isModifier()) {
         return;
+    }
+    if (!keyEvent.key().isSimple() &&
+        (!keyEvent.key().check(FcitxKey_BackSpace) || preeditStr_.empty())) {
+        // The client handles this key, it needs the text before.
+        flushPending();
     }
     // While typing, the client may still report the text from before the last
     // keys. Only trust it after a pause or a reset, e.g. a click.
@@ -899,7 +960,8 @@ void UnikeyState::prepareDirect(const KeyEvent &keyEvent) {
     uic_.resetBuf();
     autoCommit_ = false;
     direct_ = true;
-    if (!keyEvent.rawKey().check(FcitxKey_space) && mayRebuild) {
+    if (!keyEvent.rawKey().check(FcitxKey_space) && mayRebuild && !passed_ &&
+        !unreported_) {
         rebuildDirect();
     }
 }
@@ -948,23 +1010,39 @@ void UnikeyState::rebuildDirect() {
 }
 
 void UnikeyState::applyDirect() {
+    if (pendingTimer_) {
+        // The pending text ends with what is shown.
+        pendingTo_.resize(pendingTo_.size() - shown_.size());
+        pendingTo_ += preeditStr_;
+        shown_ = preeditStr_;
+        return;
+    }
     if (shown_ == preeditStr_) {
         return;
     }
+    if (unreported_) {
+        replaceLater(shown_, preeditStr_);
+    } else {
+        replaceWord(shown_, preeditStr_);
+    }
+    shown_ = preeditStr_;
+}
+
+void UnikeyState::replaceWord(const std::string &from, const std::string &to) {
+    if (from == to) {
+        return;
+    }
     size_t same = 0;
-    while (same < shown_.size() && same < preeditStr_.size() &&
-           shown_[same] == preeditStr_[same]) {
+    while (same < from.size() && same < to.size() && from[same] == to[same]) {
         same++;
     }
     // Do not split a character.
-    while (
-        same > 0 &&
-        ((same < shown_.size() && (shown_[same] & 0xC0) == 0x80) ||
-         (same < preeditStr_.size() && (preeditStr_[same] & 0xC0) == 0x80))) {
+    while (same > 0 && ((same < from.size() && (from[same] & 0xC0) == 0x80) ||
+                        (same < to.size() && (to[same] & 0xC0) == 0x80))) {
         same--;
     }
-    const auto removed = utf8::length(shown_.substr(same));
-    const auto added = preeditStr_.substr(same);
+    const auto removed = utf8::length(from.substr(same));
+    const auto added = to.substr(same);
 
     if (removed > 0) {
         auto offset = -static_cast<int>(removed);
@@ -984,9 +1062,139 @@ void UnikeyState::applyDirect() {
         ic_->commitString(added);
     }
     replaceSelection(added, removed);
-    history_.push_back(shown_);
-    shown_ = preeditStr_;
+    changed_ = false;
+    trimEnd(tail_, removed);
+    tail_ += added;
+    if (const auto length = utf8::length(tail_); length > MAX_TAIL) {
+        tail_.erase(0, utf8::ncharByteLength(tail_.begin(), length - MAX_TAIL));
+    }
+    unreported_ = true;
     lastEdit_ = now(CLOCK_MONOTONIC);
+}
+
+void UnikeyState::replaceLater(const std::string &from, const std::string &to) {
+    pendingFrom_ = from;
+    pendingTo_ = to;
+    pendingErase_ = 0;
+    const auto wait = changed_   ? CLIENT_CHANGED_USEC
+                      : reports_ ? CLIENT_BUSY_USEC
+                                 : CLIENT_WAIT_USEC;
+    pendingTimer_ = engine_->instance()->eventLoop().addTimeEvent(
+        CLOCK_MONOTONIC, now(CLOCK_MONOTONIC) + wait, 1000,
+        [this](EventSourceTime *, uint64_t) {
+            if (unreported_) {
+                // It changed the text on its own or does not report, start
+                // over.
+                tail_.clear();
+                reports_ = changed_;
+                replaced_.reset();
+            }
+            flushPending();
+            return true;
+        });
+}
+
+void UnikeyState::flushPending() {
+    if (!pendingTimer_) {
+        return;
+    }
+    // This may run inside the timer, keep it alive until the end.
+    const auto timer = std::move(pendingTimer_);
+    if (pendingErase_ > 0) {
+        const auto &surrounding = ic_->surroundingText();
+        const auto &text = surrounding.text();
+        const auto cursor = std::min({static_cast<size_t>(surrounding.cursor()),
+                                      static_cast<size_t>(surrounding.anchor()),
+                                      utf8::length(text)});
+        const auto end = utf8::ncharByteLength(text.begin(), cursor);
+        const auto count = utf8::length(pendingFrom_) + pendingErase_;
+        const auto begin = utf8::ncharByteLength(
+            text.begin(), cursor > count ? cursor - count : 0);
+        const auto from = text.substr(begin, end - begin);
+        if (from.ends_with(pendingFrom_)) {
+            pendingFrom_ = from;
+        }
+    }
+    replaceWord(pendingFrom_, pendingTo_);
+}
+
+void UnikeyState::dropPending() {
+    tail_.clear();
+    if (!pendingTimer_) {
+        return;
+    }
+    pendingTimer_.reset();
+    // The cursor may be somewhere else, do not delete anything there.
+    if (pendingTo_.starts_with(pendingFrom_)) {
+        ic_->commitString(pendingTo_.substr(pendingFrom_.size()));
+    }
+}
+
+// BackSpace on text that is not sent yet.
+bool UnikeyState::erasePending(KeyEvent &keyEvent) {
+    if (!pendingTimer_ || !preeditStr_.empty() ||
+        !keyEvent.key().check(FcitxKey_BackSpace)) {
+        return false;
+    }
+    if (!pendingTo_.empty()) {
+        trimEnd(pendingTo_, 1);
+    } else {
+        pendingErase_++;
+    }
+    uic_.resetBuf();
+    shown_.clear();
+    lastKey_ = now(CLOCK_MONOTONIC);
+    keyEvent.filterAndAccept();
+    return true;
+}
+
+void UnikeyState::keyPassed(const KeyEvent &keyEvent) {
+    if (keyEvent.rawKey().isModifier()) {
+        return;
+    }
+    passed_ = true;
+    if (keyEvent.key().check(FcitxKey_BackSpace) && !tail_.empty()) {
+        trimEnd(tail_, 1);
+        unreported_ = true;
+        changed_ = false;
+    } else {
+        tail_.clear();
+    }
+}
+
+void UnikeyState::clientReported() {
+    passed_ = false;
+    const auto &surrounding = ic_->surroundingText();
+    const auto &text = surrounding.text();
+    const size_t cursor = std::min(surrounding.cursor(), surrounding.anchor());
+    const auto length = utf8::lengthValidated(text);
+    if (!surrounding.isValid() || length == utf8::INVALID_LENGTH ||
+        cursor > length) {
+        return;
+    }
+    const auto report =
+        std::make_tuple(text, surrounding.cursor(), surrounding.anchor());
+    // Rich text fields turn some spaces into no-break spaces.
+    const auto before = stringutils::replaceAll(
+        text.substr(0, utf8::ncharByteLength(text.begin(), cursor)), "\u00a0",
+        " ");
+    if (!before.ends_with(tail_) || replaced_ == report) {
+        unreported_ = true;
+        if (std::exchange(lastReport_, report) != report) {
+            changed_ = true;
+            lastChange_ = now(CLOCK_MONOTONIC);
+            if (pendingTimer_) {
+                pendingTimer_->setNextInterval(CLIENT_CHANGED_USEC);
+                pendingTimer_->setOneShot();
+            }
+        }
+        return;
+    }
+    lastReport_ = report;
+    unreported_ = false;
+    replaced_.reset();
+    reports_ = reports_ || !tail_.empty();
+    flushPending();
 }
 
 void UnikeyState::updatePreedit() {

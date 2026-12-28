@@ -36,7 +36,8 @@ const CapabilityFlags direct{CapabilityFlag::Preedit,
                              CapabilityFlag::SurroundingText};
 
 // Applies commit and delete like a real client, and reports its text back
-// `lag` keys late.
+// `lag` keys late. Like Chromium, it drops a deletion when it has not reported
+// its current text yet.
 class TextField : public InputContext {
 public:
     TextField(InputContextManager &manager, CapabilityFlags caps,
@@ -45,8 +46,7 @@ public:
         created();
         setCapabilityFlags(caps);
         focusIn();
-        surroundingText().setText("", 0, 0);
-        updateSurroundingText();
+        catchUp();
     }
     ~TextField() override { destroy(); }
     const char *frontend() const override { return "test"; }
@@ -54,6 +54,9 @@ public:
     // '<' is BackSpace, '|' is Return.
     void type(const std::string &keys) {
         for (char c : keys) {
+            if (c == '|') {
+                catchUp();
+            }
             const Key key = c == '<'   ? Key(FcitxKey_BackSpace)
                             : c == '|' ? Key(FcitxKey_Return)
                                        : Key(static_cast<KeySym>(c));
@@ -76,33 +79,25 @@ public:
     void select(size_t anchor, size_t cursor) {
         cursor_ = cursor;
         anchor_ = anchor;
-        pending_.clear();
         reset();
-        report();
+        catchUp();
     }
 
     // Inline completion: insert and select what follows the word.
     void complete(const std::string &t) {
+        catchUp();
         const auto cursor = cursor_;
         insert(t);
         anchor_ = cursor;
-        report(true);
+        catchUp();
     }
-    void report(bool now = false) {
-        pending_.push_back({text, cursor_, anchor_});
-        while (pending_.size() > (now ? 0 : lag_)) {
-            const auto state = pending_.front();
-            pending_.pop_front();
-            surroundingText().setText(state.text, state.cursor, state.anchor);
-            updateSurroundingText();
-            if (now && pending_.empty()) {
-                // The client keeps reporting this until it catches up.
-                for (size_t i = 0; i < lag_; i++) {
-                    pending_.push_back(state);
-                }
-                break;
-            }
-        }
+    void catchUp() {
+        pending_.clear();
+        do {
+            tell({text, cursor_, anchor_});
+        } while (known_ != text);
+        // The next reports are late again.
+        pending_.assign(lag_, {text, cursor_, anchor_});
     }
 
     std::string text;
@@ -111,7 +106,9 @@ public:
 protected:
     void commitStringImpl(const std::string &t) override { insert(t); }
     void deleteSurroundingTextImpl(int offset, unsigned int size) override {
-        erase(offset, size);
+        if (known_ == text) {
+            erase(offset, size);
+        }
     }
     void forwardKeyImpl(const ForwardKeyEvent & /*key*/) override {}
     void updatePreeditImpl() override {
@@ -121,6 +118,23 @@ protected:
     }
 
 private:
+    struct State {
+        std::string text;
+        size_t cursor;
+        size_t anchor;
+    };
+
+    void tell(const State &state) {
+        known_ = state.text;
+        surroundingText().setText(state.text, state.cursor, state.anchor);
+        updateSurroundingText();
+    }
+    void report() {
+        pending_.push_back({text, cursor_, anchor_});
+        const auto state = pending_.front();
+        pending_.pop_front();
+        tell(state);
+    }
     void insert(const std::string &t) {
         const auto begin = std::min(cursor_, anchor_);
         const auto from = utf8::ncharByteLength(text.begin(), begin);
@@ -140,16 +154,11 @@ private:
         cursor_ = anchor_ = from;
     }
 
-    struct State {
-        std::string text;
-        size_t cursor;
-        size_t anchor;
-    };
-
     size_t lag_;
     size_t cursor_ = 0;
     size_t anchor_ = 0;
     std::deque<State> pending_;
+    std::string known_;
 };
 
 void run(Instance *instance) {
@@ -170,7 +179,8 @@ void run(Instance *instance) {
     for (const std::string keys :
          {"tieengs vieetj|", "nguwowif Vieejt Nam, xin chaof.|",
           "thuowngr thuwowngr|", "tieengs< Vieetj<<n|", "chaof|banj|",
-          "chaof< chaof|", "expect windows google|", "aaa ddd ww|"}) {
+          "chaof< chaof|", "xonb<g rooif <<ooif|", "ab<<<c vieetj  <n|",
+          "expect windows google|", "aaa ddd ww|"}) {
         TextField reference(icm, CapabilityFlag::Preedit);
         reference.type(keys);
         FCITX_ASSERT(reference.preedits > 0);
@@ -205,8 +215,9 @@ void run(Instance *instance) {
                 TextField field(icm, direct, lag);
                 field.text = "0123456789aXYZ";
                 field.select(backward ? 14 : 11, backward ? 11 : 14);
-                field.report(true);
+                field.catchUp();
                 field.type(keys);
+                field.catchUp();
                 FCITX_ASSERT(field.text == expected)
                     << "lag " << lag << ": " << field.text;
             }
@@ -218,6 +229,7 @@ void run(Instance *instance) {
         field.type("0123456789 a");
         field.complete("XYZ");
         field.type("as");
+        field.catchUp();
         FCITX_ASSERT(field.text == "0123456789 ấ")
             << "lag " << lag << ": " << field.text;
     }
@@ -230,6 +242,7 @@ void run(Instance *instance) {
         FCITX_ASSERT(field.text == "xin tiê")
             << "lag " << lag << ": " << field.text;
         field.type("ngs");
+        field.catchUp();
         FCITX_ASSERT(field.text == "xin tiếng")
             << "lag " << lag << ": " << field.text;
     }
