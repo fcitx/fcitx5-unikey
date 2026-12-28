@@ -26,6 +26,7 @@
 #include <fcitx/inputpanel.h>
 #include <fcitx/instance.h>
 #include <string>
+#include <unistd.h>
 #include <utility>
 
 using namespace fcitx;
@@ -91,6 +92,12 @@ public:
         anchor_ = cursor;
         catchUp();
     }
+    // A report with more to come, deletions do not work until then.
+    void tellOnly(const std::string &t) {
+        known_ = "\n";
+        surroundingText().setText(t, utf8::length(t), utf8::length(t));
+        updateSurroundingText();
+    }
     void catchUp() {
         pending_.clear();
         do {
@@ -98,6 +105,14 @@ public:
         } while (known_ != text);
         // The next reports are late again.
         pending_.assign(lag_, {text, cursor_, anchor_});
+    }
+
+    // The client handles this key, so nothing may be held back.
+    void settle() {
+        catchUp();
+        KeyEvent event(this, Key(FcitxKey_Home));
+        FCITX_ASSERT(!keyEvent(event));
+        catchUp();
     }
 
     std::string text;
@@ -122,9 +137,11 @@ private:
         std::string text;
         size_t cursor;
         size_t anchor;
+        bool operator==(const State &) const = default;
     };
 
     void tell(const State &state) {
+        told_ = state;
         known_ = state.text;
         surroundingText().setText(state.text, state.cursor, state.anchor);
         updateSurroundingText();
@@ -133,7 +150,9 @@ private:
         pending_.push_back({text, cursor_, anchor_});
         const auto state = pending_.front();
         pending_.pop_front();
-        tell(state);
+        if (state != told_) {
+            tell(state);
+        }
     }
     void insert(const std::string &t) {
         const auto begin = std::min(cursor_, anchor_);
@@ -158,6 +177,7 @@ private:
     size_t cursor_ = 0;
     size_t anchor_ = 0;
     std::deque<State> pending_;
+    State told_{};
     std::string known_;
 };
 
@@ -245,6 +265,48 @@ void run(Instance *instance) {
         field.catchUp();
         FCITX_ASSERT(field.text == "xin tiếng")
             << "lag " << lag << ": " << field.text;
+    }
+    {
+        // A busy client reports the deletion before the new text.
+        TextField field(icm, direct, 1);
+        field.type("tie");
+        field.catchUp();
+        field.type("e");
+        field.tellOnly("ti");
+        usleep(30000);
+        field.type("s");
+        field.catchUp();
+        FCITX_ASSERT(field.text == "tiế") << field.text;
+    }
+    {
+        // The new line is reported late, the next word has started already.
+        TextField field(icm, direct, 2);
+        field.type("a");
+        field.catchUp();
+        field.type("|d");
+        field.tellOnly("a\n");
+        usleep(30000);
+        field.type("di");
+        field.catchUp();
+        FCITX_ASSERT(field.text == "a\nđi") << field.text;
+    }
+    {
+        // An editor that reports each edit in several steps, and only knows
+        // about it after the last one.
+        TextField field(icm, direct, 2);
+        for (const std::string key : {"t", "i", "e"}) {
+            const auto before = field.text;
+            field.type(key);
+            field.catchUp();
+            field.tellOnly(before);
+            field.catchUp();
+        }
+        field.type("e");
+        field.type("s");
+        field.tellOnly("tiê");
+        field.tellOnly("ti");
+        field.settle();
+        FCITX_ASSERT(field.text == "tiế") << field.text;
     }
     // Everything else keeps the preedit.
     for (const auto caps :

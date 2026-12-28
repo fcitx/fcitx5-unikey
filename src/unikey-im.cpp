@@ -78,6 +78,8 @@ constexpr uint64_t CLIENT_BUSY_USEC = 1500000;
 // It reported something else than expected, maybe there is more to come.
 constexpr uint64_t CLIENT_CHANGED_USEC = 100000;
 constexpr uint64_t CLIENT_TRANSIENT_USEC = 20000;
+// Editors like VS Code report one edit in several steps.
+constexpr uint64_t CLIENT_SETTLE_USEC = 4000;
 constexpr size_t MAX_TAIL = 64;
 const unsigned int Unikey_OC[] = {CONV_CHARSET_XUTF8,  CONV_CHARSET_TCVN3,
                                   CONV_CHARSET_VNIWIN, CONV_CHARSET_VIQR,
@@ -185,6 +187,7 @@ public:
         }
         preedit(keyEvent);
         if (!keyEvent.accepted()) {
+            flushPending();
             keyPassed(keyEvent);
         }
 
@@ -427,6 +430,9 @@ private:
     size_t pendingErase_ = 0;
     // What the client should have before the cursor by now.
     std::string tail_;
+    // The same without what the last edit added, a busy client may report the
+    // deletion first.
+    std::string halfTail_;
     // The client has not reported our last edit yet.
     bool unreported_ = false;
     // The client has reported our edits before.
@@ -434,6 +440,8 @@ private:
     // It changed since our last edit, but not to what we expect.
     bool changed_ = false;
     uint64_t lastChange_ = 0;
+    // It went on reporting after it had reported an edit.
+    bool steps_ = false;
     // The client handled a key, and has not reported since.
     bool passed_ = false;
     std::tuple<std::string, unsigned int, unsigned int> lastReport_;
@@ -937,11 +945,6 @@ void UnikeyState::prepareDirect(const KeyEvent &keyEvent) {
     if (keyEvent.rawKey().isModifier()) {
         return;
     }
-    if (!keyEvent.key().isSimple() &&
-        (!keyEvent.key().check(FcitxKey_BackSpace) || preeditStr_.empty())) {
-        // The client handles this key, it needs the text before.
-        flushPending();
-    }
     // While typing, the client may still report the text from before the last
     // keys. Only trust it after a pause or a reset, e.g. a click.
     const auto time = now(CLOCK_MONOTONIC);
@@ -1064,6 +1067,7 @@ void UnikeyState::replaceWord(const std::string &from, const std::string &to) {
     replaceSelection(added, removed);
     changed_ = false;
     trimEnd(tail_, removed);
+    halfTail_ = removed > 0 ? tail_ : std::string();
     tail_ += added;
     if (const auto length = utf8::length(tail_); length > MAX_TAIL) {
         tail_.erase(0, utf8::ncharByteLength(tail_.begin(), length - MAX_TAIL));
@@ -1120,6 +1124,7 @@ void UnikeyState::flushPending() {
 
 void UnikeyState::dropPending() {
     tail_.clear();
+    halfTail_.clear();
     if (!pendingTimer_) {
         return;
     }
@@ -1153,6 +1158,7 @@ void UnikeyState::keyPassed(const KeyEvent &keyEvent) {
         return;
     }
     passed_ = true;
+    halfTail_.clear();
     if (keyEvent.key().check(FcitxKey_BackSpace) && !tail_.empty()) {
         trimEnd(tail_, 1);
         unreported_ = true;
@@ -1163,7 +1169,8 @@ void UnikeyState::keyPassed(const KeyEvent &keyEvent) {
 }
 
 void UnikeyState::clientReported() {
-    passed_ = false;
+    // The first report after a key that the client handled may be anything.
+    const bool passed = std::exchange(passed_, false);
     const auto &surrounding = ic_->surroundingText();
     const auto &text = surrounding.text();
     const size_t cursor = std::min(surrounding.cursor(), surrounding.anchor());
@@ -1179,8 +1186,10 @@ void UnikeyState::clientReported() {
         text.substr(0, utf8::ncharByteLength(text.begin(), cursor)), "\u00a0",
         " ");
     if (!before.ends_with(tail_) || replaced_ == report) {
+        steps_ = steps_ || (!unreported_ && !passed && !tail_.empty());
         unreported_ = true;
-        if (std::exchange(lastReport_, report) != report) {
+        const bool half = !halfTail_.empty() && before.ends_with(halfTail_);
+        if (std::exchange(lastReport_, report) != report && !half && !passed) {
             changed_ = true;
             lastChange_ = now(CLOCK_MONOTONIC);
             if (pendingTimer_) {
@@ -1191,10 +1200,16 @@ void UnikeyState::clientReported() {
         return;
     }
     lastReport_ = report;
+    halfTail_.clear();
     unreported_ = false;
     replaced_.reset();
     reports_ = reports_ || !tail_.empty();
-    flushPending();
+    if (pendingTimer_ && steps_) {
+        pendingTimer_->setNextInterval(CLIENT_SETTLE_USEC);
+        pendingTimer_->setOneShot();
+    } else {
+        flushPending();
+    }
 }
 
 void UnikeyState::updatePreedit() {
