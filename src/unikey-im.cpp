@@ -14,6 +14,7 @@
 #include "usrkeymap.h"
 #include "vnconv.h"
 #include "vnlexi.h"
+#include <algorithm>
 #include <cassert>
 #include <cstddef>
 #include <cstdint>
@@ -21,6 +22,7 @@
 #include <fcitx-config/iniparser.h>
 #include <fcitx-utils/capabilityflags.h>
 #include <fcitx-utils/charutils.h>
+#include <fcitx-utils/event.h>
 #include <fcitx-utils/fs.h>
 #include <fcitx-utils/i18n.h>
 #include <fcitx-utils/key.h>
@@ -63,6 +65,7 @@ FCITX_DEFINE_LOG_CATEGORY(unikey, "unikey");
 
 constexpr auto CONVERT_BUF_SIZE = 1024;
 constexpr auto MAX_LENGTH_VNWORD = 7;
+constexpr uint64_t DIRECT_LAG_USEC = 500000;
 const unsigned int Unikey_OC[] = {CONV_CHARSET_XUTF8,  CONV_CHARSET_TCVN3,
                                   CONV_CHARSET_VNIWIN, CONV_CHARSET_VIQR,
                                   CONV_CHARSET_BKHCM2, CONV_CHARSET_UNI_CSTRING,
@@ -144,7 +147,8 @@ public:
             return;
         }
 
-        if (keyEvent.key().isSimple() &&
+        prepareDirect(keyEvent);
+        if (!direct_ && keyEvent.key().isSimple() &&
             !keyEvent.rawKey().check(FcitxKey_space)) {
             rebuildPreedit();
         }
@@ -168,6 +172,14 @@ public:
     void syncState(KeySym sym = FcitxKey_None);
     void updatePreedit();
 
+    // Direct commit: the client already has the word being typed, only send
+    // what changed.
+    bool canDirect() const;
+    bool clientHasWord() const;
+    void prepareDirect(const KeyEvent &keyEvent);
+    void rebuildDirect();
+    void applyDirect();
+
     void eraseChars(int num_chars) {
         int i;
         int k;
@@ -189,6 +201,9 @@ public:
     void reset() {
         uic_.resetBuf();
         preeditStr_.clear();
+        direct_ = false;
+        shown_.clear();
+        history_.clear();
         updatePreedit();
         lastShiftPressed_ = FcitxKey_None;
     }
@@ -203,7 +218,7 @@ public:
         // Check if output charset is utf8, otherwise it doesn't make much
         // sense.
         // conflict with the rebuildPreedit feature
-        if (!*engine_->config().surroundingText ||
+        if (canDirect() || !*engine_->config().surroundingText ||
             *engine_->config().modifySurroundingText ||
             *engine_->config().oc != UkConv::XUTF8) {
             return;
@@ -344,6 +359,7 @@ public:
     }
 
     bool mayRebuildStateFromSurroundingText_ = false;
+    bool freshSurroundingText_ = false;
 
 private:
     UnikeyEngine *engine_;
@@ -352,6 +368,13 @@ private:
     bool lastKeyWithShift_ = false;
     std::string preeditStr_;
     bool autoCommit_ = false;
+    bool direct_ = false;
+    // Part of the current word that the client already has.
+    std::string shown_;
+    // Earlier states of the current word, the client may report them late.
+    std::vector<std::string> history_;
+    uint64_t lastEdit_ = 0;
+    uint64_t lastKey_ = 0;
     KeySym lastShiftPressed_ = FcitxKey_None;
 };
 
@@ -576,7 +599,7 @@ void UnikeyState::preedit(KeyEvent &keyEvent) {
         // auto commit word that never need to change later in preedit string
         // (like consonant - phu am) if macro enabled, then not auto commit.
         // Because macro may change any word
-        if (!*engine_->config().macro &&
+        if (!direct_ && !*engine_->config().macro &&
             (uic_.isAtWordBeginning() || autoCommit_) &&
             // conflict with the rebuildPreedit feature
             !*engine_->config().modifySurroundingText) {
@@ -593,7 +616,7 @@ void UnikeyState::preedit(KeyEvent &keyEvent) {
             uic_.isAtWordBeginning() &&
             (sym == FcitxKey_w || sym == FcitxKey_W)) {
             uic_.putChar(sym);
-            if (!*engine_->config().macro) {
+            if (!direct_ && !*engine_->config().macro) {
                 return;
             }
             preeditStr_.append(sym == FcitxKey_w ? "w" : "W");
@@ -640,6 +663,7 @@ void UnikeyEngine::reset(const InputMethodEntry & /*entry*/,
     auto *state = event.inputContext()->propertyFor(&factory_);
     state->reset();
     if (event.type() == EventType::InputContextReset) {
+        state->freshSurroundingText_ = true;
         if (event.inputContext()->capabilityFlags().test(
                 CapabilityFlag::SurroundingText)) {
             state->mayRebuildStateFromSurroundingText_ = true;
@@ -734,7 +758,9 @@ void UnikeyState::handleIgnoredKey() {
 }
 
 void UnikeyState::commit() {
-    if (!preeditStr_.empty()) {
+    if (direct_) {
+        applyDirect();
+    } else if (!preeditStr_.empty()) {
         ic_->commitString(preeditStr_);
     }
     reset();
@@ -769,7 +795,160 @@ void UnikeyState::syncState(KeySym sym) {
     // end process result of ukengine
 }
 
+bool UnikeyState::canDirect() const {
+    const auto caps = ic_->capabilityFlags();
+    return *engine_->config().directCommit &&
+           *engine_->config().oc == UkConv::XUTF8 &&
+           // Inline completion does not mix well with editing the text.
+           !caps.test(CapabilityFlag::Url) &&
+           !caps.test(CapabilityFlag::Terminal) &&
+           caps.test(CapabilityFlag::SurroundingText) &&
+           ic_->surroundingText().isValid();
+}
+
+bool UnikeyState::clientHasWord() const {
+    const auto &surrounding = ic_->surroundingText();
+    const auto &text = surrounding.text();
+    const size_t cursor = std::min(surrounding.cursor(), surrounding.anchor());
+    const auto length = utf8::lengthValidated(text);
+    if (length == utf8::INVALID_LENGTH || cursor > length) {
+        return false;
+    }
+    const std::string_view before(text.data(),
+                                  utf8::ncharByteLength(text.begin(), cursor));
+    if (before.ends_with(shown_)) {
+        return true;
+    }
+    // The client may not have caught up with the last few keys yet.
+    return now(CLOCK_MONOTONIC) - lastEdit_ < DIRECT_LAG_USEC &&
+           std::any_of(
+               history_.begin(), history_.end(),
+               [before](const auto &old) { return before.ends_with(old); });
+}
+
+void UnikeyState::prepareDirect(const KeyEvent &keyEvent) {
+    if (keyEvent.rawKey().isModifier()) {
+        return;
+    }
+    // While typing, the client may still report the text from before the last
+    // keys. Only trust it after a pause or a reset, e.g. a click.
+    const auto time = now(CLOCK_MONOTONIC);
+    const bool mayRebuild =
+        freshSurroundingText_ || time - lastKey_ >= DIRECT_LAG_USEC;
+    freshSurroundingText_ = false;
+    lastKey_ = time;
+    if (direct_ && (!canDirect() || !clientHasWord())) {
+        // The cursor is somewhere else now, the old word is already committed.
+        reset();
+    }
+    if (direct_ || !preeditStr_.empty() || !keyEvent.key().isSimple() ||
+        !canDirect()) {
+        return;
+    }
+    uic_.resetBuf();
+    autoCommit_ = false;
+    direct_ = true;
+    if (!keyEvent.rawKey().check(FcitxKey_space) && mayRebuild) {
+        rebuildDirect();
+    }
+}
+
+void UnikeyState::rebuildDirect() {
+    const auto &surrounding = ic_->surroundingText();
+    const auto &text = surrounding.text();
+    const size_t cursor = surrounding.cursor();
+    const auto length = utf8::lengthValidated(text);
+    if (length == utf8::INVALID_LENGTH || cursor > length ||
+        surrounding.anchor() != surrounding.cursor()) {
+        return;
+    }
+    std::vector<VnLexiName> chars;
+    size_t index = 0;
+    for (uint32_t unicode : utf8::MakeUTF8CharRange(text)) {
+        const auto ch = charToVnLexi(unicode);
+        if (index == cursor) {
+            if (ch != vnl_nonVnChar) {
+                // Inside a word.
+                return;
+            }
+            break;
+        }
+        index++;
+        if (ch == vnl_nonVnChar) {
+            chars.clear();
+        } else {
+            chars.push_back(ch);
+        }
+    }
+    if (chars.empty() || chars.size() > MAX_LENGTH_VNWORD) {
+        return;
+    }
+    for (auto ch : chars) {
+        uic_.rebuildChar(ch);
+        syncState();
+    }
+    const auto end = utf8::ncharByteLength(text.begin(), cursor);
+    if (!std::string_view(text.data(), end).ends_with(preeditStr_)) {
+        uic_.resetBuf();
+        preeditStr_.clear();
+        return;
+    }
+    shown_ = preeditStr_;
+}
+
+void UnikeyState::applyDirect() {
+    if (shown_ == preeditStr_) {
+        return;
+    }
+    size_t same = 0;
+    while (same < shown_.size() && same < preeditStr_.size() &&
+           shown_[same] == preeditStr_[same]) {
+        same++;
+    }
+    // Do not split a character.
+    while (
+        same > 0 &&
+        ((same < shown_.size() && (shown_[same] & 0xC0) == 0x80) ||
+         (same < preeditStr_.size() && (preeditStr_[same] & 0xC0) == 0x80))) {
+        same--;
+    }
+    const auto removed = utf8::length(shown_.substr(same));
+    const auto added = preeditStr_.substr(same);
+
+    auto &surrounding = ic_->surroundingText();
+    auto text = surrounding.text();
+    const size_t begin = std::min(surrounding.cursor(), surrounding.anchor());
+    const size_t end = std::max(surrounding.cursor(), surrounding.anchor());
+    if (removed > 0) {
+        // Cover the selection too, e.g. an inline completion after the word.
+        const auto offset = static_cast<int>(begin) -
+                            static_cast<int>(surrounding.cursor()) -
+                            static_cast<int>(removed);
+        ic_->deleteSurroundingText(offset, removed + (end - begin));
+    }
+    if (!added.empty()) {
+        ic_->commitString(added);
+    }
+    // Keep our copy of the surrounding text up to date, the next key may come
+    // before the client reports it.
+    if (surrounding.isValid() && end <= utf8::length(text) &&
+        removed <= begin) {
+        const auto from = utf8::ncharByteLength(text.begin(), begin - removed);
+        const auto to = utf8::ncharByteLength(text.begin(), end);
+        text.replace(from, to - from, added);
+        const auto cursor = begin - removed + utf8::length(added);
+        surrounding.setText(text, cursor, cursor);
+    }
+    history_.push_back(shown_);
+    shown_ = preeditStr_;
+    lastEdit_ = now(CLOCK_MONOTONIC);
+}
+
 void UnikeyState::updatePreedit() {
+    if (direct_) {
+        applyDirect();
+        return;
+    }
     auto &inputPanel = ic_->inputPanel();
 
     inputPanel.reset();
