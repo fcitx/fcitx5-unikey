@@ -64,6 +64,11 @@ FCITX_CONFIGURATION(
     Option<bool> modifySurroundingText{
         this, "ModifySurroundingText",
         _("Allow to modify surrounding text (experimental)"), false};
+    Option<bool> directCommit{
+        this, "DirectCommit",
+        _("Commit text directly when surrounding text is available "
+          "(experimental)"),
+        false};
     Option<EmbeddedPreeditStyle> preeditStyle{this, "PreeditStyle",
                                               _("Style of the preedit text"),
                                               EmbeddedPreeditStyle::Underline};
